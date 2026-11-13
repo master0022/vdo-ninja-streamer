@@ -30,6 +30,8 @@ public static class ServeMode
     private static readonly object WriteLock = new();
     private static readonly AtomicSettingsStore Store = new(Path.Combine(AppContext.BaseDirectory, "settings-v02.json"));
 
+    private const int ServeKeyframeSeconds = 20;
+
     private static CancellationTokenSource? _streamCancel;
     private static Task? _streamTask;
 
@@ -139,6 +141,11 @@ public static class ServeMode
 
         settings = settings with
         {
+            // The server asks for a keyframe whenever a viewer joins or loses one, so periodic
+            // ones are only a safety net; each is a visible dip in sharpness. And the bitrate
+            // stays what was asked, so the picture is the same from start to end.
+            KeyframeIntervalSeconds = ServeKeyframeSeconds,
+            AdaptiveNetwork = false,
             Width = (int?)message["width"] ?? settings.Width,
             Height = (int?)message["height"] ?? settings.Height,
             FramesPerSecond = (int?)message["fps"] ?? settings.FramesPerSecond,

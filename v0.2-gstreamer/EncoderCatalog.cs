@@ -116,32 +116,36 @@ internal static class EncoderCatalog
         SetBitrate(encoder, entry, bitrateKbps, fps);
     }
 
+    private const int RateBufferMs = 100;
+
     /// <summary>
     /// Changes bitrate on a running encoder. NVENC, AMF, QSV and x264 all
     /// reconfigure on the fly without a new keyframe or a dropped session.
-    /// The rate-control buffer is kept at about one frame of bitrate: with the
-    /// encoder default (about a second) a keyframe can be 10x an average frame,
-    /// the packet burst overflows a home uplink or the server's queue, and
-    /// viewers freeze until the next keyframe, over and over.
+    /// The rate-control buffer caps how big one frame may be, which matters for
+    /// keyframes. With the encoder default (about a second) the keyframe's packet
+    /// burst overflows a home uplink or the server's queue and viewers freeze.
+    /// With a single frame's worth, every keyframe comes out starved and blurry
+    /// and the picture takes half a second to sharpen again: visible pulsing.
+    /// A tenth of a second is clean on both counts (measured against Broadcast Box).
     /// </summary>
     public static void SetBitrate(Element encoder, Entry entry, int bitrateKbps, int fps)
     {
         var kbps = Math.Max(100, bitrateKbps);
         TrySet(encoder, "bitrate", kbps.ToString());
-        var frameKbit = Math.Max(1, kbps / Math.Max(1, fps));
+        var bufferKbit = Math.Max(1, kbps * RateBufferMs / 1000);
         switch (entry.Kind)
         {
             case EncoderKind.H264Nvenc or EncoderKind.HevcNvenc or EncoderKind.Av1Nvenc:
-                TrySet(encoder, "vbv-buffer-size", frameKbit.ToString()); // kbit
+                TrySet(encoder, "vbv-buffer-size", bufferKbit.ToString()); // kbit
                 break;
             case EncoderKind.H264Amf:
                 TrySet(encoder, "max-bitrate", (kbps * 3 / 2).ToString());
                 break;
             case EncoderKind.H264MediaFoundation:
-                TrySet(encoder, "vbv-buffer-size", (frameKbit * 1000 / 8).ToString()); // bytes
+                TrySet(encoder, "vbv-buffer-size", (bufferKbit * 1000 / 8).ToString()); // bytes
                 break;
             case EncoderKind.H264X264:
-                TrySet(encoder, "vbv-buf-capacity", Math.Max(40, 1500 / Math.Max(1, fps)).ToString()); // ms
+                TrySet(encoder, "vbv-buf-capacity", RateBufferMs.ToString()); // ms
                 break;
         }
     }
