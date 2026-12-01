@@ -201,6 +201,7 @@ public sealed class GStreamerEngine : IDisposable
         private long _encodedFrames;
         // Held in a field: the native side keeps calling it for every frame.
         private PadProbeCallback? _countFrames;
+        private NackResponder? _nack;
 
         public string Description => $"{(target.SourceKind == VideoSourceKind.Monitor ? $"monitor {target.MonitorIndex}" : $"window 0x{target.Hwnd:X}")} -> {factory} -> {(outputPath is null ? "WHIP " + settings.WhipEndpoint : outputPath)}";
 
@@ -227,6 +228,7 @@ public sealed class GStreamerEngine : IDisposable
                     if (!WindowDiscovery.IsAlive(target))
                         return new(healthy is not null, healthy?.Elapsed ?? TimeSpan.Zero, WindowGoneError, true, busMessages);
 
+                    if (_nack is { Listening: false }) _nack.TryListen(engine._pipeline);
                     var frames = Interlocked.Read(ref _encodedFrames);
                     if (healthy is null && frames > 0) healthy = Stopwatch.StartNew();
                     if (healthy is null && started.Elapsed > EncoderStartTimeout)
@@ -238,7 +240,7 @@ public sealed class GStreamerEngine : IDisposable
                     {
                         metrics.Sample();
                         var (loss, rtt) = outputPath is null ? network.Read(engine._pipeline) : (null, null);
-                        observer.OnTrace?.Invoke($"encoded {(frames - framesAtLastTick) / interval:0.0} fps, system CPU {cpu.Sample():0}%, loss {(loss is null ? "n/a" : loss.Value.ToString("P1"))}, RTT {(rtt is null ? "n/a" : rtt.Value.ToString("0") + " ms")}");
+                        observer.OnTrace?.Invoke($"encoded {(frames - framesAtLastTick) / interval:0.0} fps, system CPU {cpu.Sample():0}%, loss {(loss is null ? "n/a" : loss.Value.ToString("P1"))}, resent {_nack?.Resent ?? 0}, RTT {(rtt is null ? "n/a" : rtt.Value.ToString("0") + " ms")}");
                         Apply(bitrate.Tick(new NetworkSample(interval, loss, rtt)));
                         lastTick = now;
                         framesAtLastTick = frames;
@@ -278,6 +280,8 @@ public sealed class GStreamerEngine : IDisposable
             {
                 metrics.Sample();
                 engine.StopPipeline();
+                _nack?.Dispose();
+                _nack = null;
             }
         }
 
@@ -362,12 +366,15 @@ public sealed class GStreamerEngine : IDisposable
                 Set(whip, "whip-endpoint", settings.WhipEndpoint);
                 Set(whip, "auth-token", settings.BearerToken);
                 Set(whip, "use-link-headers", true);
+                var webrtc = FindWebRtcBin(pipeline) ?? throw new InvalidOperationException("whipsink has no webrtcbin.");
+                NackResponder.Prepare(pipeline, webrtc);
 
                 var pay = Make(entry.Codec switch { "h265" => "rtph265pay", "av1" => "rtpav1pay", _ => "rtph264pay" }, "video-pay", pipeline);
                 if (entry.Codec != "av1") Set(pay, "config-interval", -1);
                 Set(pay, "pt", entry.Codec switch { "h265" => 98u, "av1" => 99u, _ => 96u });
                 var outQueue = PacketQueue("encoded-video-queue", pipeline);
                 video.AddRange([pay, outQueue, whip]);
+                _nack = new NackResponder(pay, outQueue);
 
                 var payAudio = Make("rtpopuspay", "opus-pay", pipeline);
                 Set(payAudio, "pt", 97u);
@@ -521,13 +528,6 @@ public sealed class GStreamerEngine : IDisposable
         // regular calling convention; the trailing zero is a harmless extra.
         [DllImport("gobject-2.0-0.dll", CharSet = CharSet.Ansi)]
         private static extern void g_signal_emit_by_name(nint instance, string signal, nint pad, nint promise, nint terminator);
-
-        private static Element? FindWebRtcBin(Pipeline pipeline)
-        {
-            var iterator = pipeline.IterateAllByElementFactoryName("webrtcbin");
-            var value = new GLib.Value();
-            return iterator.Next(ref value) == IteratorResult.Ok ? value.Val as Element : null;
-        }
     }
 
     /// <summary>Whole-machine CPU load, so a game eating the CPU counts too.</summary>
@@ -571,6 +571,13 @@ public sealed class GStreamerEngine : IDisposable
             ? null
             : new(_samples.Average(s => s.Cpu), _samples.Max(s => s.Cpu), _samples.Max(s => s.WorkingSet),
                 (long)_process.TotalProcessorTime.TotalMilliseconds, _samples.Count);
+    }
+
+    private static Element? FindWebRtcBin(Pipeline pipeline)
+    {
+        var iterator = pipeline.IterateAllByElementFactoryName("webrtcbin");
+        var value = new GLib.Value();
+        return iterator.Next(ref value) == IteratorResult.Ok ? value.Val as Element : null;
     }
 
     private static Element Make(string factory, string name, Pipeline pipeline)
